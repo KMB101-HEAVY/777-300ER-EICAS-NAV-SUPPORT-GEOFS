@@ -73,9 +73,28 @@ try {
   const log = (...a) => console.log('[B777]', ...a);
 
   const RANGES = [10, 20, 40, 80, 160, 320, 640];
-  const S = { range: 40, auto: false, legends: true, sens: 0.03, glow: true, glowColor: 'amber', glowI: 1.2, fontName: '', force: false, ndMode: 'hdg', showArpt: true, showSta: true, showWpt: true,
+  const S = { range: 40, auto: false, legends: true, sens: 0.03, glow: true, halo: true, cut: 0.55, zr: 0.3, zd: 0.9, zshow: false, zmsg: '', dim: 0.45, dimNight: true, dimNow: 0, glowColor: 'lime', glowI: 1.5, glowN: 0, haloOn: false, fontName: '', force: false, ndMode: 'hdg', showArpt: true, showSta: true, showWpt: true,
               hooksND: 0, hooksEI: 0, paintedND: 0, paintedEI: 0, navCount: 0, navPath: '' };
   const orig = { nd: null, ec: null };
+  (function () {
+    let sv = {}; try { sv = JSON.parse(localStorage.getItem('b777-look') || '{}') || {}; } catch (e) { sv = {}; }
+    S.lineMul = isFinite(sv.lineMul) ? sv.lineMul : 1.5;   // multiplies every line width on ND/EICAS
+    S.tw = isFinite(sv.tw) ? sv.tw : 0.9;                  // extra stroke on all text (px)
+    S.fuelUnit = sv.fuelUnit === 'lb' ? 'lb' : 'kg';
+    S.boosted = false;
+    try { S.thick = parseFloat(localStorage.getItem('b777-thick')); } catch (e) { S.thick = NaN; }
+    if (!isFinite(S.thick)) S.thick = 1.0;
+  })();
+  function saveLook() { try { localStorage.setItem('b777-look', JSON.stringify({ lineMul: S.lineMul, tw: S.tw, fuelUnit: S.fuelUnit })); } catch (e) { /* ignore */ } }
+  // multiplies every ctx.lineWidth assignment, so all existing lines get thicker without touching each draw call
+  function boostLines(ctx) {
+    if (ctx.__b7boost) return;
+    try {
+      const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ctx), 'lineWidth');
+      Object.defineProperty(ctx, 'lineWidth', { get() { return d.get.call(this); }, set(v) { d.set.call(this, v * S.lineMul); }, configurable: true });
+      ctx.__b7boost = true; S.boosted = true;
+    } catch (e) { S.boosted = false; }
+  }
 
   function is777() {
     if (S.force) return true;
@@ -118,7 +137,13 @@ try {
     g.save();
     g.font = (REALFONT ? 400 : (weight || 500)) + ' ' + size + 'px ' + FONT;       // Futura Condensed *Medium* has one weight
     g.fillStyle = color || COL.white; g.textAlign = align || 'left'; g.textBaseline = 'alphabetic';
-    g.translate(x, y); g.scale(CONDENSE, 1); g.fillText(String(s), 0, 0);
+    g.translate(x, y); g.scale(CONDENSE, 1);
+    g.fillText(String(s), 0, 0);
+    if (S.tw > 0) {                                   // faux-bold: stroke the text in its own colour
+      g.strokeStyle = g.fillStyle; g.lineJoin = 'round';
+      g.lineWidth = S.tw / (S.boosted ? S.lineMul : 1);
+      g.strokeText(String(s), 0, 0);
+    }
     g.restore();
   }
 
@@ -430,7 +455,7 @@ try {
     } catch (e) { fuelCache = null; }
     return fuelCache;
   }
-  const kg1000 = lb => (lb * 0.45359237 / 1000).toFixed(1);
+  const kg1000 = lb => (S.fuelUnit === 'lb' ? lb / 1000 : lb * 0.45359237 / 1000).toFixed(1);   // the Fuel & Range mod stores pounds
 
   /* ------------------------------------------------------------- shared bus (FMC + overhead panel) */
   // window.GFSBus.thrust()   -> set by the FMC script: { derate, assumed, flexOn, limit, f1, f2, flexLimit }   (else the FMC screen is read)
@@ -658,7 +683,7 @@ try {
     const low = fu && fu.left < fu.cap * 0.1;
     [[L, 330], [C, 403], [R, 476]].forEach(([t2, x]) => T(g, t2, x, 428, 24, low ? COL.amber : COL.white, 'center', 600));
     T(g, 'TOTAL FUEL', 300, 462, 15, COL.white); T(g, tot, 440, 464, 27, low ? COL.amber : COL.green, 'right', 600);
-    T(g, 'KGS X', 448, 454, 12, COL.cyan); T(g, '1000', 448, 468, 12, COL.cyan);
+    T(g, S.fuelUnit === 'lb' ? 'LBS X' : 'KGS X', 448, 454, 12, COL.cyan); T(g, '1000', 448, 468, 12, COL.cyan);
     T(g, 'TO REMAIN', 300, 494, 15, COL.cyan); T(g, rem, 440, 496, 25, COL.magenta, 'right', 600);
   }
 
@@ -666,6 +691,7 @@ try {
   function paint(part, kind) {
     const api = part && part.canvasAPI, ctx = api && api.context;
     if (!ctx) return false;
+    boostLines(ctx);
     const w = api.width || (api.canvas && api.canvas.width) || 512, h = api.height || (api.canvas && api.canvas.height) || 512;
     try {
       api.clear(COL.bg);
@@ -673,6 +699,7 @@ try {
       if (kind === 'nd') drawND(ctx); else drawEICAS(ctx);
       ctx.restore();
       if (kind === 'nd') S.paintedND++; else S.paintedEI++;
+      (S.last = S.last || {})[kind] = performance.now();
       return true;
     } catch (e) { try { ctx.restore(); } catch (x) { /* ignore */ } if (!S.err) { S.err = 1; console.error('[B777] paint failed', e); } return false; }
   }
@@ -723,23 +750,56 @@ try {
   }
 
   /* ------------------------------------------------------------ glow */
-  // 'all'  : every bright pixel self-illuminates (also knobs / throttle).
-  // 'edge' : only pixels with fine local contrast (printed legends, button text) light up;
-  //          big smooth bright surfaces (throttle, knobs) have no local contrast, so they stay dark.
-  const GLSL_ALL =
+  // Look: 777 electroluminescent panels = lime-green legends / outlines with a hotter core, dark panel in between.
+  // 'edge' : only texels with fine local contrast (printed legends, outlines) light up fully; big smooth bright surfaces
+  //          (throttle, knobs) keep only a faint floor (u_f), so outlines stay continuous at any distance.
+  // 'all'  : every bright texel lights up.
+  // Both use a soft, continuous response (no hard on/off) so thin lines don't sparkle, and saturated texels
+  // (annunciator lenses, coloured markings) keep their own colour instead of turning lime.
+  const GLSL_COMMON =
+    'vec3 b7Tint(vec3 d, float lum) {\n' +
+    '  float mx = max(d.r, max(d.g, d.b)), sat = mx - min(d.r, min(d.g, d.b));\n' +
+    '  vec3 core = mix(u_c, vec3(1.0, 1.0, 0.82), 0.5);\n' +
+    '  vec3 col = mix(u_c, core, smoothstep(0.65, 1.0, lum));\n' +
+    '  return mix(col, d / max(mx, 0.001), smoothstep(0.3, 0.6, sat) * 0.7);\n' +
+    '}\n';
+    const GLSL_ALL = GLSL_COMMON +
     'void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {\n' +
     '  float lum = dot(material.diffuse, vec3(0.3, 0.59, 0.11));\n' +
-    '  float m = smoothstep(u_t, u_t + 0.25, lum);\n' +
-    '  material.emissive += u_c * (0.55 + 0.45 * lum) * m * u_i;\n' +
+    '  float m = smoothstep(u_t, u_t + 0.20, lum);\n' +
+    '  material.emissive += b7Tint(material.diffuse, lum) * (0.35 + 0.45 * lum) * m * u_i;\n' +
+    '  material.diffuse *= (1.0 - u_d);\n' +
+    '  material.specular *= (1.0 - u_d);\n' +
     '}';
-  const GLSL_EDGE =
+  const GLSL_EDGE = GLSL_COMMON +
     'void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {\n' +
-    '  float lum = dot(material.diffuse, vec3(0.3, 0.59, 0.11));\n' +
-    '  float detail = smoothstep(u_e, u_e * 4.0, fwidth(lum));\n' +
-    '  float m = smoothstep(u_t, u_t + 0.25, lum) * detail;\n' +
-    '  material.emissive += u_c * (0.55 + 0.45 * lum) * m * u_i;\n' +
+    '  float lum0 = dot(material.diffuse, vec3(0.3, 0.59, 0.11));\n' +
+    '  float fw = fwidth(lum0);\n' +
+    '  float lum = clamp(lum0 + u_w * fw * 3.0, 0.0, 1.0);\n' +
+    '  float detail = smoothstep(u_e, u_e * 4.0, fw);\n' +
+    '  float m = smoothstep(u_t, u_t + 0.20, lum) * mix(u_f, 1.0, max(detail, smoothstep(0.86, 0.97, lum)));\n' +
+    '  material.emissive += b7Tint(material.diffuse, lum) * (0.35 + 0.45 * lum) * m * u_i;\n' +
+    '  material.diffuse *= (1.0 - u_d);\n' +
+    '  material.specular *= (1.0 - u_d);\n' +
     '}';
-  const GLOW = { amber: [1.0, 0.5, 0.1], green: [0.4, 1.0, 0.5], white: [1.0, 0.95, 0.85] };
+  const GLOW = { lime: [0.70, 1.0, 0.12], amber: [1.0, 0.5, 0.1], green: [0.4, 1.0, 0.5], white: [1.0, 0.95, 0.85] };
+  /* exclusion zones: soft spheres (cockpit-model coordinates, saved in localStorage) that are exempt from glow AND dim,
+     used for seats, headsets and anything else that is not a control / indication */
+  const ZMAX = 16;
+  let ZN = [];
+  try { ZN = (JSON.parse(localStorage.getItem('b777-zones') || '[]') || []).filter(z => Array.isArray(z) && z.length === 4 && z.every(isFinite)).slice(0, ZMAX); } catch (e) { ZN = []; }
+  const saveZones = () => { try { localStorage.setItem('b777-zones', JSON.stringify(ZN)); } catch (e) { /* ignore */ } };
+  const GLSL_ZONES =
+    'float b7Zone(vec3 p, vec4 z) {\n  if (z.w <= 0.0) return 0.0;\n  return 1.0 - smoothstep(z.w * 0.85, z.w, distance(p, z.xyz));\n}\n' +
+    'float b7Excl(vec3 pEC) {\n  vec3 p = (u_e2l * vec4(pEC, 1.0)).xyz;\n  float k = 0.0;\n' +
+    Array.from({ length: ZMAX }, (_, i) => '  k = max(k, b7Zone(p, u_z' + i + '));\n').join('') + '  return k;\n}\n';
+  // the zone variant of a shader (only built when at least one zone exists, so the normal path stays untouched)
+  const zonify = g => g.replace(GLSL_COMMON, GLSL_COMMON + GLSL_ZONES)
+    .replace('  material.emissive += ', '  float ex = b7Excl(fsInput.attributes.positionEC), keep = 1.0 - ex;\n  material.emissive += ')
+    .replace('* m * u_i;', '* m * u_i * keep;')
+    .replace('(1.0 - u_d);\n  material.specular *= (1.0 - u_d);', '(1.0 - u_d * keep);\n  material.specular *= (1.0 - u_d * keep);')
+    .replace(/\}\s*$/, '  material.emissive += vec3(1.0, 0.0, 0.8) * ex * 0.4 * u_zs;\n}');
+  let glowList = [];
   let glowNames = null;
   function derivSupported() {
     try { const c = geofs.api.viewer.scene.context; return !!(c.webgl2 || c.standardDerivatives); } catch (e) { return false; }
@@ -749,31 +809,135 @@ try {
     Object.keys(inst.parts || {}).forEach(k => {
       const p = inst.parts[k], m = p && p['3dmodel'] && p['3dmodel']._model;
       if (!m || !('customShader' in m)) return;
-      const hit = glowNames ? glowNames.indexOf(k) !== -1 : (/cockpit|interior|ovhd|overhead|pedestal|panel|mcp|glare/i.test(k) && !/glass|screen|pfd|nd|ecam/i.test(k));
+      const hit = glowNames ? glowNames.indexOf(k) !== -1 : (/cockpit|interior|ovhd|overhead|pedestal|panel|mcp|glare|ovh|roof|dash|instrument|console|flight.?deck|fcu|autopilot|cdu|quadrant/i.test(k) && !/glass|screen|pfd|nd|ecam/i.test(k));
       if (hit) out.push({ name: k, m });
     });
     return out;
   }
+  // cockpit dim: darkens every glow-targeted cockpit part (instrument screens are excluded from those parts), so the lit
+  // legends stand out. 'night only' fades it in as the sun goes down and out again in daylight.
+  function cockpitDim() {
+    let d = S.dim;
+    if (S.dimNight) { const el = sunUp(); if (el !== null) d *= clamp((0.1 - el) / 0.25, 0, 1); }
+    S.dimNow = d;
+    return d;
+  }
   function applyGlow() {
     if (!window.Cesium || !Cesium.CustomShader) return 0;
-    const edge = S.legends && derivSupported(), key = edge ? 'edge' : 'all';
+    const edge = S.legends && derivSupported(), zon = ZN.length > 0, dimNow = cockpitDim();
+    const key = (edge ? 'edge' : 'all') + (zon ? 'Z' : '') + '6';
     let n = 0;
+    glowList = [];
     cockpitModels().forEach(({ m }) => {
+      glowList.push(m);
       try {
-        if (S.glow && is777()) {
+        if ((S.glow || dimNow > 0.001) && is777()) {
           if (!m.__b777shader || m.__b777key !== key) {
-            m.__b777shader = new Cesium.CustomShader({
-              uniforms: { u_i: { type: Cesium.UniformType.FLOAT, value: S.glowI }, u_t: { type: Cesium.UniformType.FLOAT, value: 0.45 }, u_e: { type: Cesium.UniformType.FLOAT, value: S.sens }, u_c: { type: Cesium.UniformType.VEC3, value: new Cesium.Cartesian3(...GLOW[S.glowColor]) } },
-              fragmentShaderText: edge ? GLSL_EDGE : GLSL_ALL });
+            const U = Cesium.UniformType;
+            const uni = { u_i: { type: U.FLOAT, value: S.glowI }, u_t: { type: U.FLOAT, value: S.cut }, u_e: { type: U.FLOAT, value: S.sens },
+                          u_f: { type: U.FLOAT, value: 0.0 }, u_w: { type: U.FLOAT, value: S.thick }, u_d: { type: U.FLOAT, value: dimNow }, u_c: { type: U.VEC3, value: new Cesium.Cartesian3(...GLOW[S.glowColor]) } };
+            if (zon) {
+              uni.u_zs = { type: U.FLOAT, value: 0 };
+              uni.u_e2l = { type: U.MAT4, value: Cesium.Matrix4.clone(Cesium.Matrix4.IDENTITY) };
+              for (let i = 0; i < ZMAX; i++) uni['u_z' + i] = { type: U.VEC4, value: new Cesium.Cartesian4(1e6, 1e6, 1e6, 0) };
+            }
+            const txt = edge ? GLSL_EDGE : GLSL_ALL;
+            m.__b777shader = new Cesium.CustomShader({ uniforms: uni, fragmentShaderText: zon ? zonify(txt) : txt });
             m.__b777key = key;
           }
-          m.__b777shader.setUniform('u_i', S.glowI); m.__b777shader.setUniform('u_e', S.sens); m.__b777shader.setUniform('u_c', new Cesium.Cartesian3(...(GLOW[S.glowColor] || GLOW.amber)));
-          if (m.customShader !== m.__b777shader) m.customShader = m.__b777shader;
+          const sh = m.__b777shader;
+          sh.setUniform('u_i', S.glow ? S.glowI : 0); sh.setUniform('u_d', dimNow); sh.setUniform('u_e', S.sens); sh.setUniform('u_t', S.cut); sh.setUniform('u_w', S.thick);
+          sh.setUniform('u_c', new Cesium.Cartesian3(...(GLOW[S.glowColor] || GLOW.lime)));
+          if (zon) {
+            sh.setUniform('u_zs', S.zshow ? 1 : 0);
+            for (let i = 0; i < ZMAX; i++) { const z = ZN[i] || [1e6, 1e6, 1e6, 0]; sh.setUniform('u_z' + i, new Cesium.Cartesian4(z[0], z[1], z[2], z[3])); }
+          }
+          if (m.customShader !== sh) m.customShader = sh;
           n++;
         } else if (m.__b777shader && m.customShader === m.__b777shader) m.customShader = undefined;
       } catch (e) { if (!S.gerr) { S.gerr = 1; console.error('[B777] glow failed', e); } }
     });
+    S.glowN = n;
     return n;
+  }
+
+  // eye space -> cockpit-model space, refreshed every frame (only while zones exist)
+  let zonesHooked = false;
+  function hookZones() {
+    if (zonesHooked) return;
+    try {
+      const v = geofs.api.viewer, inv = new Cesium.Matrix4(), e2l = new Cesium.Matrix4();
+      v.scene.preRender.addEventListener(() => {
+        if (!ZN.length) return;
+        glowList.forEach(m => {
+          const sh = m.__b777shader;
+          if (!sh || !m.__b777key || m.__b777key.indexOf('Z') < 0) return;
+          Cesium.Matrix4.inverse(m.modelMatrix, inv); Cesium.Matrix4.multiply(inv, v.camera.inverseViewMatrix, e2l); sh.setUniform('u_e2l', e2l);
+        });
+      });
+      zonesHooked = true;
+    } catch (e) { /* retried on the next tick */ }
+  }
+  function crosshairLocal(m) {           // the point under the screen centre, in cockpit-model coordinates
+    const v = geofs.api.viewer, sc = v.scene, cam = v.camera;
+    let w = null, hit = false;
+    try { if (sc.pickPositionSupported) { const cv = sc.canvas; w = sc.pickPosition(new Cesium.Cartesian2(cv.clientWidth / 2, cv.clientHeight / 2)); hit = !!w; } } catch (e) { w = null; }
+    if (hit && Cesium.Cartesian3.distance(w, cam.positionWC) > 4) return { far: true };
+    if (!w) w = Cesium.Cartesian3.add(cam.positionWC, Cesium.Cartesian3.multiplyByScalar(cam.directionWC, S.zd, new Cesium.Cartesian3()), new Cesium.Cartesian3());
+    return { p: Cesium.Matrix4.multiplyByPoint(Cesium.Matrix4.inverse(m.modelMatrix, new Cesium.Matrix4()), w, new Cesium.Cartesian3()), hit };
+  }
+  function zoneUi() { try { if (panel) panel.querySelector('#b7zs').checked = !!S.zshow; } catch (e) { /* ignore */ } }
+  function addZone() {
+    const m = glowList[0];
+    if (!m) { S.zmsg = 'no cockpit model'; return null; }
+    if (ZN.length >= ZMAX) { S.zmsg = 'max ' + ZMAX + ' zones'; return null; }
+    const c = crosshairLocal(m);
+    if (c.far) { S.zmsg = 'aim at the seat / headset (centre of screen)'; return null; }
+    const sc = Cesium.Matrix4.getScale(m.modelMatrix, new Cesium.Cartesian3()).x || 1;
+    ZN.push([c.p.x, c.p.y, c.p.z, S.zr / sc]);
+    saveZones(); S.zshow = true; zoneUi(); S.zmsg = 'added #' + ZN.length + (c.hit ? '' : ' (no depth pick: placed ' + S.zd + ' m ahead - tune Pick distance)');
+    applyGlow(); status();
+    return ZN[ZN.length - 1];
+  }
+  function scaleLast(f) {
+    const z = ZN[ZN.length - 1];
+    if (!z) { S.zmsg = 'no zone yet'; status(); return; }
+    z[3] *= f; saveZones(); S.zshow = true; zoneUi(); S.zmsg = 'zone #' + ZN.length + ' radius ' + z[3].toFixed(2); applyGlow(); status();
+  }
+  function undoZone() { ZN.pop(); saveZones(); S.zmsg = 'removed, ' + ZN.length + ' left'; applyGlow(); status(); }
+  function clearZones() { ZN.length = 0; saveZones(); S.zshow = false; zoneUi(); S.zmsg = 'cleared'; applyGlow(); status(); }
+
+  /* halo: Cesium bloom, only in the cockpit view and only when the sun is down, so daylight scenes are untouched */
+  let haloPrev = null;
+  function sunUp() {                       // sin(sun elevation) at the camera, or null when it can't be computed
+    try {
+      const v = geofs.api.viewer, jd = v.clock.currentTime;
+      const mtx = Cesium.Transforms.computeIcrfToFixedMatrix(jd) || Cesium.Transforms.computeTemeToPseudoFixedMatrix(jd);
+      const sun = Cesium.Matrix3.multiplyByVector(mtx, Cesium.Simon1994PlanetaryPositions.computeSunPositionInEarthInertialFrame(jd), new Cesium.Cartesian3());
+      return Cesium.Cartesian3.dot(Cesium.Cartesian3.normalize(sun, sun), Cesium.Cartesian3.normalize(v.camera.positionWC, new Cesium.Cartesian3()));
+    } catch (e) { return null; }
+  }
+    function haloTune() {
+    try {
+      const b = geofs.api.viewer.scene.postProcessStages.bloom;
+      if (b && S.haloOn) Object.assign(b.uniforms, { sigma: 3.0 + S.thick * 1.5, delta: 1.0 + S.thick * 0.4 });
+    } catch (e) {}
+  }
+    function updateHalo() {
+    try {
+      const b = geofs.api.viewer.scene.postProcessStages.bloom;
+      if (!b) return;
+      const mode = geofs.camera && geofs.camera.currentModeName, cockpit = !mode || /cockpit/i.test(mode), el = sunUp();
+      const want = S.halo && S.glow && is777() && cockpit && el !== null && el < 0.05;
+      if (want && !S.haloOn) {
+        haloPrev = { en: b.enabled, u: Object.assign({}, b.uniforms) };
+        Object.assign(b.uniforms, { contrast: 128, brightness: -0.28, delta: 1.0 + S.thick * 0.4, sigma: 3.0 + S.thick * 1.5, stepSize: 1.2, glowOnly: false });
+        b.enabled = true; S.haloOn = true;
+      } else if (!want && S.haloOn) {
+        if (haloPrev) { Object.assign(b.uniforms, haloPrev.u); b.enabled = haloPrev.en; }
+        S.haloOn = false;
+      }
+    } catch (e) {}
   }
 
   /* ------------------------------------------------------------- panel */
@@ -803,8 +967,19 @@ try {
     panel.style.cssText = 'position:fixed;left:8px;top:8px;z-index:99999;background:rgba(0,0,0,.75);color:#fff;font:12px monospace;padding:8px;border-radius:6px;width:240px;';
     panel.innerHTML = '<b>777 ND/EICAS</b> <a id="b7x" style="float:right;cursor:pointer">–</a><div id="b7body">' +
       '<div id="b7st" style="color:#9f9;margin:4px 0;line-height:1.3"></div>' +
-      '<label><input type="checkbox" id="b7glow" checked> Panel glow</label> <input type="range" id="b7gi" min="0" max="3" step="0.1" value="1.2" style="width:70px"><br>' +
-      'Glow colour <select id="b7gc"><option value="amber">amber</option><option value="green">green</option><option value="white">white</option></select><br>' +
+      '<label><input type="checkbox" id="b7glow" checked> Panel glow</label> <input type="range" id="b7gi" min="0" max="3" step="0.1" value="1.5" style="width:70px"><br>' +
+      '<label><input type="checkbox" id="b7halo" checked> Halo (night, cockpit view)</label><br>' +
+      'Cockpit dim <input type="range" id="b7dim" min="0" max="0.9" step="0.05" value="0.45" style="width:70px"> <label><input type="checkbox" id="b7dimn" checked> night only</label><br>' +
+      'Glow colour <select id="b7gc"><option value="lime">lime (777)</option><option value="amber">amber</option><option value="green">green</option><option value="white">white</option></select><br>' +
+      'Legend thickness <input type="range" id="b7th" min="0" max="3" step="0.1" style="width:90px"><br>' +
+      'Screen lines <input type="range" id="b7lw" min="1" max="3" step="0.1" style="width:60px"> text <input type="range" id="b7tw" min="0" max="2" step="0.1" style="width:50px"> <button id="b7fu"></button><br>' +
+      '<b>Own screens</b> (aircraft without ND / EICAS slots)<br>' +
+      'ND <button id="b7vnd"></button> <button id="b7vndp">Pin</button> <button id="b7vndu">Unpin</button><br>' +
+      'EICAS <button id="b7veicas"></button> <button id="b7veicasp">Pin</button> <button id="b7veicasu">Unpin</button><br>' +
+      'Exclude seats / headsets: aim the screen centre at one, then <button id="b7za">Add</button> <button id="b7zu">Undo</button> <button id="b7zc">Clear</button><br>' +
+      'Zone size <input type="range" id="b7zr" min="0.1" max="2" step="0.05" value="0.3" style="width:70px"> m <label><input type="checkbox" id="b7zs"> show</label><br>' +
+      'Pick distance <input type="range" id="b7zd" min="0.3" max="3" step="0.05" value="0.9" style="width:70px" title="only used when this GeoFS cannot read depth under the crosshair"> m <button id="b7zb">Bigger</button> <button id="b7zm">Smaller</button><br>' +
+      'Surface cutoff <input type="range" id="b7cut" min="0.3" max="0.9" step="0.025" value="0.55" style="width:70px" title="raise it if knobs / levers still glow, lower it if thin legends are missing"><br>' +
       '<label><input type="checkbox" id="b7leg" checked> Legends only</label> <input type="range" id="b7se" min="0.005" max="0.12" step="0.005" value="0.03" style="width:70px" title="legend sensitivity"><br>' +
       '<label><input type="checkbox" id="b7force"> Force on any aircraft</label><br>' +
       '<label><input type="checkbox" id="b7arpt" checked> ARPT</label> <label><input type="checkbox" id="b7sta" checked> STA</label> <label><input type="checkbox" id="b7wpt" checked> WPT</label><br>' +
@@ -812,9 +987,30 @@ try {
     document.body.appendChild(panel);
     const q = s => panel.querySelector(s);
     q('#b7x').onclick = () => { const b = q('#b7body'); b.style.display = b.style.display === 'none' ? '' : 'none'; };
+    q('#b7th').value = S.thick;
+    q('#b7th').oninput = e => { S.thick = parseFloat(e.target.value); try { localStorage.setItem('b777-thick', S.thick); } catch (x) { /* ignore */ } applyGlow(); haloTune(); };
+    q('#b7lw').value = S.lineMul; q('#b7tw').value = S.tw;
+    q('#b7fu').textContent = 'Fuel: ' + S.fuelUnit.toUpperCase();
+    q('#b7lw').oninput = e => { S.lineMul = parseFloat(e.target.value); saveLook(); };
+    q('#b7tw').oninput = e => { S.tw = parseFloat(e.target.value); saveLook(); };
+    q('#b7fu').onclick = e => { S.fuelUnit = S.fuelUnit === 'kg' ? 'lb' : 'kg'; e.target.textContent = 'Fuel: ' + S.fuelUnit.toUpperCase(); saveLook(); };
+    ['nd', 'eicas'].forEach(k => {
+      q('#b7v' + k).onclick = () => vCycle(k);
+      q('#b7v' + k + 'p').onclick = () => vPinToggle(k);
+      q('#b7v' + k + 'u').onclick = () => vUnpin(k);
+    });
     q('#b7glow').onchange = e => { S.glow = e.target.checked; applyGlow(); };
     q('#b7gi').oninput = e => { S.glowI = parseFloat(e.target.value); applyGlow(); };
+    q('#b7dim').oninput = e => { S.dim = parseFloat(e.target.value); applyGlow(); };
+    q('#b7dimn').onchange = e => { S.dimNight = e.target.checked; applyGlow(); };
+    q('#b7halo').onchange = e => { S.halo = e.target.checked; updateHalo(); };
     q('#b7gc').onchange = e => { S.glowColor = e.target.value; applyGlow(); };
+    q('#b7za').onclick = addZone; q('#b7zu').onclick = undoZone; q('#b7zc').onclick = clearZones;
+    q('#b7zr').oninput = e => { S.zr = parseFloat(e.target.value); };
+    q('#b7zd').oninput = e => { S.zd = parseFloat(e.target.value); };
+    q('#b7zb').onclick = () => scaleLast(1.25); q('#b7zm').onclick = () => scaleLast(0.8);
+    q('#b7zs').onchange = e => { S.zshow = e.target.checked; applyGlow(); };
+    q('#b7cut').oninput = e => { S.cut = parseFloat(e.target.value); applyGlow(); };
     q('#b7leg').onchange = e => { S.legends = e.target.checked; applyGlow(); };
     q('#b7se').oninput = e => { S.sens = parseFloat(e.target.value); applyGlow(); };
     q('#b7force').onchange = e => { S.force = e.target.checked; applyGlow(); };
@@ -831,23 +1027,285 @@ try {
     if (!panel) return;
     panel.querySelector('#b7st').textContent = (is777() ? '777 detected' : 'not a 777 (use Force)') + ' | ND ' + S.hooksND + ' EICAS ' + S.hooksEI +
       ' | painted ' + S.paintedND + '/' + S.paintedEI + ' | range ' + (S.auto ? 'AUTO ' : '') + S.range + ' | navaids: ' + (S.navCount ? S.navCount + ' (' + S.navPath + ')' : 'not found') +
-      ' | fuel mod: ' + (fuelData() ? 'ok' : 'not found') + ' | glow: ' + S.glowColor + (S.legends && derivSupported() ? ' legends only' : ' all bright') + ' | font: ' + S.fontName;
+      ' | fuel mod: ' + (fuelData() ? 'ok' : 'not found') + ' | glow: ' + S.glowColor + ' on ' + S.glowN + ' part(s)' + (S.legends && derivSupported() ? ' legends only' : ' all bright') + (S.haloOn ? ' + halo' : '') + ' | dim ' + Math.round(S.dimNow * 100) + '%' + ' | zones ' + ZN.length + (S.zmsg ? ' (' + S.zmsg + ')' : '') + ' | font: ' + S.fontName + (S.vmsg ? ' | ' + S.vmsg : '');
   }
 
   window.addEventListener('keydown', e => {
     if (/INPUT|TEXTAREA/.test((e.target || {}).tagName || '')) return;
     if (e.shiftKey && e.key.toLowerCase() === 'l') { S.glow = !S.glow; applyGlow(); }
+    else if (e.shiftKey && e.key.toLowerCase() === 'x') { addZone(); }      // Shift+X = add an exclusion zone at the screen centre
+    else if (e.shiftKey && e.key.toLowerCase() === 'z') { undoZone(); }     // Shift+Z = undo the last one
     else if (e.altKey && (e.key === '[' || e.key === ']')) { stepRange(e.key === ']' ? 1 : -1); e.preventDefault(); }   // Alt+[ / Alt+] = ND zoom
   });
   window.B777 = { setFont: (n, c) => { customFont = n || ''; try { localStorage.setItem('b777-font', customFont); } catch (e) { /* ignore */ } pickFont(); if (c) CONDENSE = c; return S.fontName; }, diag, hook, S, NS, set: setOpts, stepRange, getRange: () => (S.auto ? 'auto' : S.range), setRange: r => setOpts({ range: r }),
-                  rescanNav: () => { navScanAt = 0; scanNav(); return S.navPath; }, glowParts: a => { glowNames = a; applyGlow(); }, _draw: { nd: drawND, eicas: drawEICAS } };
+                  rescanNav: () => { navScanAt = 0; scanNav(); return S.navPath; }, glowParts: a => { glowNames = a; applyGlow(); }, zoneAdd: addZone, zoneScale: scaleLast, zoneUndo: undoZone, zoneClear: clearZones, zones: () => ZN.map(z => z.slice()),
+                  parts: () => { const inst = geofs.aircraft.instance, r = Object.keys(inst.parts || {}).filter(k => { const p = inst.parts[k]; return p && p['3dmodel'] && p['3dmodel']._model; }); const g = cockpitModels().map(x => x.name); console.table(r.map(k => ({ part: k, glowing: g.indexOf(k) !== -1 }))); return r; }, _draw: { nd: drawND, eicas: drawEICAS } };
+
+  /* ------------------------------------------------------- own (virtual) screens */
+  // Aircraft without ND / EICAS display slots get their own screens: floating, draggable, resizable windows that draw the
+  // same pages. "Pin" calibrates 4 corners onto any spot in the cockpit and locks the picture there (same method as the FMC overlay).
+  // Modes per screen: Auto = shown only when the aircraft has no native slot for it, On = always, Off = never.
+  const VKEY = 'b777-virt';
+  const VS = {};
+  let vAc = '', vSlots = { nd: false, eicas: false }, vSlotAt = 0, vDrag = null;
+  const VCOL = { nd: '#4dff6a', eicas: '#4fe3ff' };
+  function vRead() { try { return JSON.parse(localStorage.getItem(VKEY)) || {}; } catch (e) { return {}; } }
+  function vAcKey() { try { const a = geofs.aircraft.instance; return String((a.aircraftRecord && a.aircraftRecord.name) || a.id || 'ac'); } catch (e) { return ''; } }
+  function vSave() {
+    if (!vAc) return;
+    try {
+      const all = vRead();
+      ['nd', 'eicas'].forEach(k => {
+        const v = VS[k]; if (!v) return;
+        const c = all[k] = all[k] || {}; c.mode = v.mode; c.x = v.x; c.y = v.y; c.w = v.w; c.pins = c.pins || {};
+        if (v.pin && !v.cal) c.pins[vAc] = v.pin; else if (!v.pin) delete c.pins[vAc];
+      });
+      localStorage.setItem(VKEY, JSON.stringify(all));
+    } catch (e) { /* ignore */ }
+  }
+  function scanSlots() {                 // does the aircraft model have an ND / ECAM render slot?
+    const r = { nd: false, eicas: false };
+    try {
+      const inst = geofs.aircraft.instance;
+      Object.keys(inst.parts || {}).forEach(n => {
+        const p = inst.parts[n]; if (!p) return;
+        (p.animations || []).forEach(a => {
+          if (!a || a.type !== 'render') return;
+          const nm = String((a.renderer && a.renderer.name) || a.value || '');
+          if (/^(nd|navd)/i.test(nm)) r.nd = true; else if (/^(ecam|eicas)/i.test(nm)) r.eicas = true;
+        });
+      });
+    } catch (e) { /* ignore */ }
+    return r;
+  }
+  function vHasSlot(k) { return vSlots[k] || (performance.now() - ((S.last || {})[k] || -1e9) < 3000); }
+  function vCockpit() { try { const m = geofs.camera && geofs.camera.currentModeName; return !m || /cockpit/i.test(m); } catch (e) { return true; } }
+  function vWant(v) {
+    if (!document.body || v.mode === 'off' || v.hidden) return false;
+    if (v.mode === 'auto' && vHasSlot(v.kind)) return false;
+    if (v.pin && v.pin.c && !v.cal && !vCockpit()) return false;
+    return true;
+  }
+  function vPx(v) { return v.pin.c.map(p => [p[0] * window.innerWidth, p[1] * window.innerHeight]); }
+  const VSRC = [[0, 0], [512, 0], [512, 512], [0, 512]];
+  function vSolveH(s, d) {               // projective transform mapping 4 points s -> 4 points d
+    const A = [];
+    for (let i = 0; i < 4; i++) {
+      const x = s[i][0], y = s[i][1], u = d[i][0], w = d[i][1];
+      A.push([x, y, 1, 0, 0, 0, -u * x, -u * y, u]);
+      A.push([0, 0, 0, x, y, 1, -w * x, -w * y, w]);
+    }
+    for (let i = 0; i < 8; i++) {
+      let p = i;
+      for (let r = i + 1; r < 8; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+      if (Math.abs(A[p][i]) < 1e-9) return null;
+      const t = A[i]; A[i] = A[p]; A[p] = t;
+      for (let r = 0; r < 8; r++) {
+        if (r === i) continue;
+        const f = A[r][i] / A[i][i];
+        for (let k = i; k < 9; k++) A[r][k] -= f * A[i][k];
+      }
+    }
+    return A.map((r, i) => r[8] / r[i]);
+  }
+  function vPose(v) {
+    const H = vSolveH(VSRC, vPx(v));
+    if (H) v.box.style.transform = 'matrix3d(' + [H[0], H[3], 0, H[6], H[1], H[4], 0, H[7], 0, 0, 1, 0, H[2], H[5], 0, 1].join(',') + ')';
+  }
+  function vApply(v) {
+    const pinned = !!(v.pin && v.pin.c), st = v.box.style;
+    st.display = v.vis ? 'block' : 'none';
+    v.handles.forEach(h => { h.style.display = (v.vis && v.cal) ? 'flex' : 'none'; });
+    v.grip.style.display = (v.vis && !pinned) ? 'block' : 'none';
+    if (!v.vis) return;
+    if (pinned) {
+      st.left = '0px'; st.top = '0px'; st.width = '512px'; st.height = '512px'; st.border = 'none';
+      st.opacity = v.cal ? '0.7' : '1'; st.outline = v.cal ? '2px dashed ' + VCOL[v.kind] : 'none';
+      st.pointerEvents = v.cal ? 'auto' : 'none'; st.cursor = 'move';
+      vPose(v);
+      const d = vPx(v);
+      v.handles.forEach((h, i) => { h.style.left = (d[i][0] - 11) + 'px'; h.style.top = (d[i][1] - 11) + 'px'; });
+    } else {
+      st.transform = 'none'; st.left = v.x + 'px'; st.top = v.y + 'px'; st.width = v.w + 'px'; st.height = v.w + 'px';
+      st.border = '2px solid #33414a'; st.opacity = '1'; st.outline = 'none'; st.pointerEvents = 'auto'; st.cursor = 'move';
+    }
+  }
+  function vCreate(kind) {
+    const sv = vRead()[kind] || {};
+    const v = { kind, mode: ['auto', 'on', 'off'].indexOf(sv.mode) >= 0 ? sv.mode : 'auto',
+                x: isFinite(sv.x) ? sv.x : (kind === 'nd' ? 20 : 340), y: isFinite(sv.y) ? sv.y : 140, w: isFinite(sv.w) ? clamp(sv.w, 120, 1000) : 300,
+                pin: null, cal: false, vis: false, hidden: false, handles: [] };
+    v.box = document.createElement('div');
+    v.box.style.cssText = 'position:fixed;left:0;top:0;z-index:99998;display:none;background:#000608;box-sizing:border-box;user-select:none;transform-origin:0 0;will-change:transform;';
+    v.cv = document.createElement('canvas'); v.cv.width = 512; v.cv.height = 512;
+    v.cv.style.cssText = 'display:block;width:100%;height:100%;pointer-events:none;';
+    v.grip = document.createElement('div');
+    v.grip.title = 'drag = resize (Alt + wheel also resizes)';
+    v.grip.style.cssText = 'position:absolute;right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize;background:linear-gradient(135deg,transparent 50%,#9aa3ad 50%);';
+    v.box.appendChild(v.cv); v.box.appendChild(v.grip);
+    document.body.appendChild(v.box);
+    for (let i = 0; i < 4; i++) {
+      const h = document.createElement('div');
+      h.textContent = String(i + 1); h.title = kind.toUpperCase() + ' screen, corner ' + (i + 1);
+      h.style.cssText = 'position:fixed;width:22px;height:22px;box-sizing:border-box;border-radius:50%;background:' + VCOL[kind] + ';color:#000;border:2px solid #000;font:bold 12px Arial;display:none;align-items:center;justify-content:center;cursor:move;z-index:99999;user-select:none;';
+      h.addEventListener('mousedown', e => { e.stopPropagation(); e.preventDefault(); vDrag = { v, t: 'corner', i }; });
+      document.body.appendChild(h); v.handles.push(h);
+    }
+    v.box.addEventListener('mousedown', e => {
+      if (e.target === v.grip) { e.stopPropagation(); e.preventDefault(); vDrag = { v, t: 'size', x: e.clientX, w: v.w }; return; }
+      e.stopPropagation(); e.preventDefault();
+      if (v.cal) vDrag = { v, t: 'all', x: e.clientX, y: e.clientY, c: v.pin.c.map(p => p.slice()) };
+      else if (!v.pin) vDrag = { v, t: 'move', dx: e.clientX - v.x, dy: e.clientY - v.y };
+    });
+    v.box.addEventListener('wheel', e => {
+      if (!e.altKey || v.pin) return;
+      v.w = clamp(v.w + (e.deltaY < 0 ? 20 : -20), 120, 1000); vApply(v); vSave(); e.preventDefault();
+    }, { passive: false });
+    return v;
+  }
+  window.addEventListener('mousemove', e => {
+    if (!vDrag) return;
+    const v = vDrag.v, W = window.innerWidth, H = window.innerHeight;
+    if (vDrag.t === 'move') { v.x = clamp(e.clientX - vDrag.dx, 0, W - 60); v.y = clamp(e.clientY - vDrag.dy, 0, H - 40); }
+    else if (vDrag.t === 'size') v.w = clamp(vDrag.w + (e.clientX - vDrag.x), 120, 1000);
+    else if (vDrag.t === 'all') { const dx = (e.clientX - vDrag.x) / W, dy = (e.clientY - vDrag.y) / H; v.pin.c = vDrag.c.map(p => [p[0] + dx, p[1] + dy]); }
+    else if (vDrag.t === 'corner') v.pin.c[vDrag.i] = [clamp(e.clientX / W, 0, 1), clamp(e.clientY / H, 0, 1)];
+    vApply(v);
+  });
+  window.addEventListener('mouseup', () => { if (vDrag) { vDrag = null; vSave(); } });
+  window.addEventListener('resize', () => { ['nd', 'eicas'].forEach(k => { if (VS[k] && VS[k].vis) vApply(VS[k]); }); });
+
+  function vDraw(v) {
+    const g = v.cv.getContext('2d'); if (!g) return;
+    boostLines(g);
+    g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = COL.bg; g.fillRect(0, 0, 512, 512);
+    g.save();
+    try { if (v.kind === 'nd') drawND(g); else drawEICAS(g); }
+    catch (e) { if (!S.verr) { S.verr = 1; console.error('[B777] own screen failed', e); } }
+    g.restore();
+  }
+
+  // ---- cockpit pin: 4 corners remembered as points on the aircraft, projected every frame (rotation only, so it is speed-proof)
+  function vScene() { try { return (typeof Cesium !== 'undefined' && geofs.api && geofs.api.viewer && geofs.api.viewer.scene) || null; } catch (e) { return null; } }
+  function vMM() { try { const m = geofs.aircraft.instance.object3d.model; return (m._model && m._model.modelMatrix) || m.modelMatrix || null; } catch (e) { return null; } }
+  function vAnchor(v) {                  // returns how many corners were read from the 3D scene (-1 = no 3D data)
+    const sc = vScene(), mm = vMM();
+    if (!sc || !mm) { v.pin.a = null; v.pin.h = null; return -1; }
+    try {
+      const inv = Cesium.Matrix4.inverseTransformation(mm, new Cesium.Matrix4());
+      const r0 = sc.canvas.getBoundingClientRect(), px = vPx(v), world = [], depths = [];
+      px.forEach((p, i) => {
+        let pos = null;
+        try { if (sc.pickPositionSupported) pos = sc.pickPosition(new Cesium.Cartesian2(p[0] - r0.left, p[1] - r0.top)); } catch (e) { /* ignore */ }
+        if (pos && isFinite(pos.x)) { const d = Cesium.Cartesian3.distance(pos, sc.camera.positionWC); if (d < 5) { world[i] = pos; depths.push(d); } }
+      });
+      const avg = depths.length ? depths.reduce((a, b) => a + b, 0) / depths.length : 1.0;
+      px.forEach((p, i) => {
+        if (world[i]) return;
+        const ray = sc.camera.getPickRay(new Cesium.Cartesian2(p[0] - r0.left, p[1] - r0.top));
+        world[i] = Cesium.Cartesian3.add(ray.origin, Cesium.Cartesian3.multiplyByScalar(ray.direction, avg, new Cesium.Cartesian3()), new Cesium.Cartesian3());
+      });
+      v.pin.a = world.map(w => { const l = Cesium.Matrix4.multiplyByPoint(inv, w, new Cesium.Cartesian3()); return [l.x, l.y, l.z]; });
+      const hp = Cesium.Matrix4.multiplyByPoint(inv, sc.camera.positionWC, new Cesium.Cartesian3());
+      v.pin.h = [hp.x, hp.y, hp.z];
+      return depths.length;
+    } catch (e) { v.pin.a = null; v.pin.h = null; return -1; }
+  }
+  function vTrack(v) {
+    if (v.cal || !v.pin || !v.pin.a || !(v.vis || v.hidden) || v.mode === 'off') return;
+    const sc = vScene(), mm = vMM(); if (!sc || !mm) return;
+    const cam = sc.camera, r0 = sc.canvas.getBoundingClientRect(), out = [];
+    const P = v.pin.h ? cam.frustum.projectionMatrix : null, cw = sc.canvas.clientWidth, ch = sc.canvas.clientHeight, rel = !!(P && cw && ch);
+    for (let i = 0; i < 4; i++) {
+      const a = v.pin.a[i]; let x, y;
+      if (rel) {
+        const r = Cesium.Matrix4.multiplyByPointAsVector(mm, new Cesium.Cartesian3(a[0] - v.pin.h[0], a[1] - v.pin.h[1], a[2] - v.pin.h[2]), new Cesium.Cartesian3());
+        const cl = Cesium.Matrix4.multiplyByVector(P, new Cesium.Cartesian4(
+          Cesium.Cartesian3.dot(r, cam.rightWC), Cesium.Cartesian3.dot(r, cam.upWC), -Cesium.Cartesian3.dot(r, cam.directionWC), 1), new Cesium.Cartesian4());
+        if (!(cl.w > 0)) { if (!v.hidden) { v.hidden = true; v.vis = false; vApply(v); } return; }     // behind the camera
+        x = (cl.x / cl.w * 0.5 + 0.5) * cw; y = (1 - (cl.y / cl.w * 0.5 + 0.5)) * ch;
+      } else {
+        const w = Cesium.Matrix4.multiplyByPoint(mm, new Cesium.Cartesian3(a[0], a[1], a[2]), new Cesium.Cartesian3());
+        const q = sc.cartesianToCanvasCoordinates(w, new Cesium.Cartesian2());
+        if (!q) { if (!v.hidden) { v.hidden = true; v.vis = false; vApply(v); } return; }
+        x = q.x; y = q.y;
+      }
+      out.push([(x + r0.left) / window.innerWidth, (y + r0.top) / window.innerHeight]);
+    }
+    v.pin.c = out;
+    if (v.hidden) { v.hidden = false; v.vis = vWant(v); vApply(v); } else vPose(v);
+  }
+  (function () {
+    let hooked = false;
+    const tick = () => { try { ['nd', 'eicas'].forEach(k => { if (VS[k]) vTrack(VS[k]); }); } catch (e) { /* ignore */ } };
+    setInterval(() => { const sc = vScene(); if (sc && !hooked) { try { sc.postRender.addEventListener(tick); hooked = true; } catch (e) { /* ignore */ } } }, 1000);
+    (function loop() { if (!hooked) tick(); requestAnimationFrame(loop); })();
+  })();
+
+  // ---- controls (called from the panel buttons)
+  function vReeval(v) { v.vis = vWant(v); vApply(v); }
+  function vCycle(k) {
+    const v = VS[k]; if (!v) return;
+    v.mode = v.mode === 'auto' ? 'on' : v.mode === 'on' ? 'off' : 'auto';
+    if (v.mode === 'off') v.cal = false;
+    vSave(); vReeval(v);
+  }
+  function vPinToggle(k) {
+    const v = VS[k]; if (!v) return;
+    if (!v.cal) {                                        // start calibrating: corners begin on the current window
+      if (v.mode !== 'on') v.mode = 'on';
+      const W = window.innerWidth, H = window.innerHeight, r = v.pin ? null : [[v.x / W, v.y / H], [(v.x + v.w) / W, v.y / H], [(v.x + v.w) / W, (v.y + v.w) / H], [v.x / W, (v.y + v.w) / H]];
+      if (r) v.pin = { c: r, a: null, h: null };
+      v.cal = true; v.hidden = false; S.vmsg = k.toUpperCase() + ': drag dots 1-4 onto the cockpit spot, then press Save pin';
+    } else {                                             // finish: lock it to the cockpit
+      v.cal = false;
+      const n = vAnchor(v);
+      S.vmsg = k.toUpperCase() + (n < 0 ? ' pinned to the screen (no 3D data)' : n === 4 ? ' locked to the cockpit' : ' locked (' + n + '/4 corners picked)');
+      vSave();
+    }
+    vReeval(v);
+  }
+  function vUnpin(k) {
+    const v = VS[k]; if (!v) return;
+    v.pin = null; v.cal = false; v.hidden = false; S.vmsg = k.toUpperCase() + ' unpinned (floating)';
+    vSave(); vReeval(v);
+  }
+  function vUi() {
+    if (!panel) return;
+    ['nd', 'eicas'].forEach(k => {
+      const v = VS[k]; if (!v) return;
+      const set = (id, t) => { const b = panel.querySelector(id); if (b && b.textContent !== t) b.textContent = t; };
+      set('#b7v' + k, v.mode === 'auto' ? 'Auto (' + (vHasSlot(k) ? 'native' : 'own') + ')' : v.mode === 'on' ? 'On' : 'Off');
+      set('#b7v' + k + 'p', v.cal ? 'Save pin' : 'Pin');
+    });
+  }
+  function vTick() {
+    try {
+      if (!(window.geofs && geofs.aircraft && geofs.aircraft.instance && document.body)) return;
+      ['nd', 'eicas'].forEach(k => { if (!VS[k]) VS[k] = vCreate(k); });
+      const key = vAcKey(), now = performance.now();
+      if (key !== vAc) {                                 // aircraft changed: load its saved pins
+        vAc = key; vSlotAt = 0;
+        const all = vRead();
+        ['nd', 'eicas'].forEach(k => { const p = ((all[k] || {}).pins || {})[key]; VS[k].pin = p && Array.isArray(p.c) && p.c.length === 4 ? p : null; VS[k].cal = false; VS[k].hidden = false; });
+      }
+      if (now - vSlotAt > 3000) { vSlots = scanSlots(); vSlotAt = now; }
+      ['nd', 'eicas'].forEach(k => {
+        const v = VS[k], w = vWant(v);
+        if (w !== v.vis) { v.vis = w; vApply(v); }
+        if (v.vis) vDraw(v);
+      });
+      vUi();
+    } catch (e) { if (!S.vtickErr) { S.vtickErr = 1; console.error('[B777] own screens', e); } }
+  }
+  setInterval(vTick, 100);
 
   /* -------------------------------------------------------------- start */
   let tries = 0, started = false;
   const t = setInterval(() => {
     tries++;
     if (window.geofs && geofs.aircraft && geofs.aircraft.instance && window.instruments && instruments.renderers && document.body) {
-      loadFont(); if (tries % 10 === 1) pickFont(); buildPanel(); patch(); applyGlow(); status();
+      loadFont(); if (tries % 10 === 1) pickFont(); buildPanel(); patch(); applyGlow(); hookZones(); updateHalo(); status();
       if (!started) { started = true; log('loaded v0.7.0, geofs.version', geofs.version); }
     }
     if (tries > 7200) clearInterval(t);
@@ -3081,6 +3539,20 @@ try {
   .oh-cat-c{display:none;padding:8px 10px;background:#1b2126;border-top:1px solid #333}
   .oh-ac{padding:9px;margin:5px 0;background:#2a3238;border:1px solid #55606a;border-radius:3px;cursor:pointer;font-size:15px;letter-spacing:.05em}
   .oh-ac:hover{background:#3a454d}
+  `;
+  css.textContent += `
+  .sec{border-width:3px}
+  .sec-t{top:-10px;font-size:12px}
+  .sec.flow .cell:not(.w2)::before{height:4px;top:19px;opacity:.95}
+  .lbl,.sec-t,.oh-title,.kl,.oh-head button{font-weight:800;-webkit-text-stroke:.45px currentColor}
+  .lbl{font-size:10.5px}
+  .sg{font-size:9px;font-weight:800;-webkit-text-stroke:.3px currentColor}
+  .pb{border-width:2px}
+  .tg .lv{width:9px;margin-left:-4.5px}
+  .kn .tk{width:3px;height:6px;margin-left:-1.5px}
+  .kn .dial::after{width:4px;margin-left:-2px}
+  .gd{border-width:3px}
+  .oh-popup{font-weight:800;-webkit-text-stroke:.3px currentColor}
   `;
   document.head.appendChild(css);
 
